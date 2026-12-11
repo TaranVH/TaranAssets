@@ -1,0 +1,605 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>TARAN'S TIMECODE TURNER 1.0</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<style>
+  :root { --bg:#16181d; --card:#1f2229; --line:#323744; --text:#e8eaf0; --dim:#9aa1b2; --accent:#4f8cff; --ok:#46c28a; --warn:#e6a23c; --bad:#e5604d; }
+  * { box-sizing:border-box; }
+  body { margin:0; background:var(--bg); color:var(--text); font:15px/1.5 system-ui, Segoe UI, sans-serif; }
+  main { max-width:1100px; margin:0 auto; padding:24px 20px 60px; }
+  h1 { font-size:22px; margin:0 0 4px; }
+  p.sub { color:var(--dim); margin:0 0 20px; }
+  .card { background:var(--card); border:1px solid var(--line); border-radius:10px; padding:16px; margin-bottom:16px; }
+  .row { display:flex; flex-wrap:wrap; gap:12px; align-items:flex-end; }
+  label { display:block; font-size:12px; color:var(--dim); margin-bottom:3px; }
+  input[type=text], select { background:#12141a; color:var(--text); border:1px solid var(--line); border-radius:6px; padding:7px 9px; font:inherit; }
+  input.path { width:520px; max-width:100%; }
+  button, .btn { background:var(--accent); color:#fff; border:0; border-radius:6px; padding:8px 14px; font:inherit; cursor:pointer; }
+  button.ghost, .btn.ghost { background:transparent; border:1px solid var(--line); color:var(--text); }
+  button.big { padding:11px 20px; font-size:16px; }
+  button:disabled { opacity:.45; cursor:default; }
+  table { width:100%; border-collapse:collapse; margin-top:12px; font-size:13px; }
+  th, td { text-align:left; padding:5px 8px; border-bottom:1px solid var(--line); white-space:nowrap; }
+  th { color:var(--dim); font-weight:600; }
+  td.name { white-space:normal; word-break:break-all; }
+  .ok { color:var(--ok); } .warn { color:var(--warn); } .bad { color:var(--bad); }
+  .hint { color:var(--dim); font-size:13px; margin-top:8px; }
+  .mono { font-family:Consolas, monospace; }
+  .tableWrap { max-height:340px; overflow:auto; }
+</style>
+</head>
+<body>
+<main>
+  <h1>TARAN'S TIMECODE TURNER 1.0</h1>
+  <p class="sub">Free-run timecode is the best way to synchronize multiple cameras, but it's often not been turned on even if a device supports it. If you don't have timecode, try this. TTT reads the real recording time stored inside each video/audio file (usually "Media Created," since "Date Created" can be reset by things like Dropbox) and lays out the clips on a Premiere timeline at their time of day, using one layer per device, WITH GAPS INCLUDED! It's not perfect, as each device's clock might be different. Also, you need to manually give it your exact folder paths, since your browser apparently can't read that info directly. Annoying, I know. Or, you could re-link files inside Premiere, which might be faster. TTT does not upload or modify your video/audio files. It simply creates an .XML file that you can import into Premiere. Then, inside that sequence, you can manually move entire layers of clips forward or backward, for a perfect sync.</p>
+
+  <div id="cams"></div>
+
+  <div class="row" style="margin-bottom:16px">
+    <button class="ghost" id="addCam">+ Add another camera</button>
+  </div>
+
+  <div class="card">
+    <div class="row">
+      <div><label>Sequence name</label><input type="text" id="seqName" value="Time of Day Layout" style="width:260px"></div>
+      <div><label>Sequence frame rate</label><select id="seqFps"></select></div>
+      <div><label><input type="checkbox" id="incAudio" checked> Include audio from video clips</label></div>
+      <div><label><input type="checkbox" id="incLabels" checked> Color-code clips by camera</label></div>
+      <div><button class="big" id="make">Create Premiere XML</button></div>
+    </div>
+    <div class="hint" id="status"></div>
+    <div class="hint">In Premiere: File &gt; Import, pick the downloaded .xml file. Each camera becomes its own video track(s). WAV files go onto audio tracks; video files onto video tracks.</div>
+  </div>
+</main>
+
+<script>
+
+// HELLO FELLOW HUMANS, THIS IS A COMMENT FROM TARAN DIRECTLY! This whole thing was vibe coded with Claude Sonnet 5.5. I've wanted a tool like this for at least a decade. I'm overall anti-AI. I know it's trained on stolen mountains of other people's work (including my own) and that sucks. If you take moral issue with that, I don't blame you. Anyway, I have no idea how the code below works. I could probably figure it out, but now I don't need to. I can just get Claude to make changes for me. Kinda scary.
+//Anyway, with that in mind, this whole thing is open source. Take it, make whatever changes you like, with or without AI assistance. You don't even need to credit me. Sell it, what do I care. I don't know what licence that might be. I just made a few prompts and tested it for bugs. Doesn't feel like I own it.
+//This thing is NOT PERFECT. But it's way better than nothing, baby!!
+
+// ================= CORE START =================
+const MAC_EPOCH_OFFSET = 2082844800;
+
+const RATES = {
+  "23.976": { real: 24000/1001, base: 24, ntsc: true,  df: 0 },
+  "24":     { real: 24,         base: 24, ntsc: false, df: 0 },
+  "25":     { real: 25,         base: 25, ntsc: false, df: 0 },
+  "29.97":  { real: 30000/1001, base: 30, ntsc: true,  df: 2 },
+  "30":     { real: 30,         base: 30, ntsc: false, df: 0 },
+  "50":     { real: 50,         base: 50, ntsc: false, df: 0 },
+  "59.94":  { real: 60000/1001, base: 60, ntsc: true,  df: 4 },
+  "60":     { real: 60,         base: 60, ntsc: false, df: 0 }
+};
+
+async function readSlice(file, start, len) {
+  return new DataView(await file.slice(start, start + len).arrayBuffer());
+}
+function fourcc(dv, o) {
+  return String.fromCharCode(dv.getUint8(o), dv.getUint8(o+1), dv.getUint8(o+2), dv.getUint8(o+3));
+}
+
+// Reads the movie header (mvhd) of an MP4/MOV-style file (also .insv).
+// Only reads a few bytes per top-level box, so multi-GB files are instant.
+async function readCreationInfo(file) {
+  const size = file.size;
+  let pos = 0, guard = 0;
+  while (pos + 8 <= size && guard++ < 10000) {
+    const h = await readSlice(file, pos, Math.min(16, size - pos));
+    let boxSize = h.getUint32(0);
+    const type = fourcc(h, 4);
+    let hdr = 8;
+    if (boxSize === 1) {
+      if (h.byteLength < 16) break;
+      boxSize = Number(h.getBigUint64(8));
+      hdr = 16;
+    } else if (boxSize === 0) {
+      boxSize = size - pos;
+    }
+    if (boxSize < hdr) break;
+    if (type === 'moov') {
+      const len = Math.min(boxSize - hdr, 4 * 1024 * 1024);
+      const dv = await readSlice(file, pos + hdr, len);
+      let o = 0;
+      while (o + 8 <= dv.byteLength) {
+        const cs = dv.getUint32(o);
+        const ct = fourcc(dv, o + 4);
+        if (ct === 'mvhd') {
+          const ver = dv.getUint8(o + 8);
+          let creation, timescale, duration;
+          if (ver === 1) {
+            creation = Number(dv.getBigUint64(o + 12));
+            timescale = dv.getUint32(o + 28);
+            duration = Number(dv.getBigUint64(o + 32));
+          } else {
+            creation = dv.getUint32(o + 12);
+            timescale = dv.getUint32(o + 20);
+            duration = dv.getUint32(o + 24);
+          }
+          const durationSec = timescale ? duration / timescale : 0;
+          if (creation <= MAC_EPOCH_OFFSET) return { error: 'No creation date stored in file header', durationSec };
+          return Object.assign({ unix: creation - MAC_EPOCH_OFFSET, durationSec }, await readAudioInfo(file, pos + hdr, Math.min(pos + boxSize, size)));
+        }
+        if (cs < 8) break;
+        o += cs;
+      }
+      return { error: 'Header found but no movie header (mvhd) inside' };
+    }
+    pos += boxSize;
+  }
+  return { error: 'Could not find a movie header (not an MP4/MOV-style file?)' };
+}
+
+
+// List the boxes between [start,end) reading only small headers (fast even for multi-GB files)
+async function listBoxes(file, start, end) {
+  const out = []; let pos = start, guard = 0;
+  while (pos + 8 <= end && guard++ < 500) {
+    const h = await readSlice(file, pos, Math.min(16, end - pos));
+    let size = h.getUint32(0), hdr = 8;
+    const type = fourcc(h, 4);
+    if (size === 1) { if (h.byteLength < 16) break; size = Number(h.getBigUint64(8)); hdr = 16; }
+    else if (size === 0) size = end - pos;
+    if (size < hdr) break;
+    out.push({ type, body: pos + hdr, end: Math.min(pos + size, end) });
+    pos += size;
+  }
+  return out;
+}
+// Does the file have an audio track, and how many channels / what sample rate?
+async function readAudioInfo(file, moovBody, moovEnd) {
+  try {
+    const traks = (await listBoxes(file, moovBody, moovEnd)).filter(b => b.type === 'trak');
+    for (const t of traks) {
+      const mdia = (await listBoxes(file, t.body, t.end)).find(b => b.type === 'mdia');
+      if (!mdia) continue;
+      const mk = await listBoxes(file, mdia.body, mdia.end);
+      const hdlr = mk.find(b => b.type === 'hdlr');
+      if (!hdlr) continue;
+      if (fourcc(await readSlice(file, hdlr.body, 12), 8) !== 'soun') continue;
+      let channels = 2, rate = 48000;
+      try {
+        const minf = mk.find(b => b.type === 'minf');
+        const stbl = minf && (await listBoxes(file, minf.body, minf.end)).find(b => b.type === 'stbl');
+        const stsd = stbl && (await listBoxes(file, stbl.body, stbl.end)).find(b => b.type === 'stsd');
+        if (stsd) {
+          const e = await readSlice(file, stsd.body + 8, 36);
+          if (e.byteLength >= 36) {
+            const ch = e.getUint16(24), sr = e.getUint16(32);
+            if (ch >= 1 && ch <= 16) channels = ch;
+            if (sr >= 8000) rate = sr;
+          }
+        }
+      } catch (e) {}
+      return { hasAudio: true, audioChannels: channels, audioRate: rate };
+    }
+    return { hasAudio: false };
+  } catch (e) { return {}; }
+}
+
+// Seconds since local midnight (uses the computer's time zone, including daylight saving on that date)
+function localParts(unix) {
+  const d = new Date(unix * 1000);
+  return {
+    date: d.getFullYear() + '-' + String(d.getMonth()+1).padStart(2,'0') + '-' + String(d.getDate()).padStart(2,'0'),
+    sec: d.getHours()*3600 + d.getMinutes()*60 + d.getSeconds()
+  };
+}
+
+function hintSecFromName(name) {
+  const m = name.match(/(\d{8})[_-]?(\d{2})(\d{2})(\d{2})/);
+  if (!m) return null;
+  const h = +m[2], mi = +m[3], s = +m[4];
+  if (h > 23 || mi > 59 || s > 59) return null;
+  return h*3600 + mi*60 + s;
+}
+
+// frame count -> timecode string, drop-frame aware
+function framesToTC(n, rateKey, dropFrame) {
+  const r = RATES[rateKey];
+  const base = r.base;
+  let f = n;
+  if (dropFrame && r.df) {
+    const per10 = base*600 - 9*r.df;
+    const perMin = base*60 - r.df;
+    const d = Math.floor(f / per10);
+    const m = f % per10;
+    f += 9*r.df*d + (m >= r.df ? r.df * Math.floor((m - r.df) / perMin) : 0);
+  }
+  const ff = f % base;
+  const ss = Math.floor(f / base) % 60;
+  const mm = Math.floor(f / (base*60)) % 60;
+  const hh = Math.floor(f / (base*3600));
+  const p = x => String(x).padStart(2, '0');
+  return p(hh) + ':' + p(mm) + ':' + p(ss) + (dropFrame && r.df ? ';' : ':') + p(ff);
+}
+
+
+// ---- WAV support ----
+function ascii(dv, o, n) {
+  let s = '';
+  for (let i = 0; i < n && o + i < dv.byteLength; i++) { const c = dv.getUint8(o + i); if (c === 0) break; s += String.fromCharCode(c); }
+  return s.trim();
+}
+function nameStamp(name) {
+  const m = name.match(/(\d{4})(\d{2})(\d{2})[_-]?(\d{2})(\d{2})(\d{2})/);
+  if (!m) return null;
+  return { y:+m[1], mo:+m[2], d:+m[3], sec:(+m[4])*3600 + (+m[5])*60 + (+m[6]) };
+}
+// WAV files have no "created" field. Broadcast WAV (bext chunk) may carry a time reference
+// (samples since midnight) or an origination date/time; otherwise fall back to the filename.
+async function readWavInfo(file) {
+  if (file.size < 12) return { error: 'File too small to be a WAV' };
+  const head = await readSlice(file, 0, 12);
+  const tag = fourcc(head, 0);
+  if (!['RIFF','RF64','BW64'].includes(tag) || fourcc(head, 8) !== 'WAVE') return { error: 'Not a WAV file' };
+  let pos = 12, guard = 0, fmt = null, dataSize = null, bext = null;
+  while (pos + 8 <= file.size && guard++ < 2000) {
+    const h = await readSlice(file, pos, 8);
+    const id = fourcc(h, 0);
+    let sz = h.getUint32(4, true);
+    const body = pos + 8;
+    if (id === 'fmt ') {
+      const d = await readSlice(file, body, Math.min(sz, 16));
+      if (d.byteLength >= 16) fmt = { channels: d.getUint16(2, true), sampleRate: d.getUint32(4, true), byteRate: d.getUint32(8, true), bits: d.getUint16(14, true) };
+    } else if (id === 'bext') {
+      const d = await readSlice(file, body, Math.min(sz, 346));
+      if (d.byteLength >= 346) {
+        bext = { date: ascii(d, 320, 10), time: ascii(d, 330, 8), tr: d.getUint32(342, true) * 4294967296 + d.getUint32(338, true) };
+      }
+    } else if (id === 'data') {
+      if (sz === 0xFFFFFFFF || body + sz > file.size) sz = file.size - body;
+      dataSize = sz;
+    }
+    pos = body + sz + (sz % 2);
+  }
+  if (!fmt || dataSize == null) return { error: 'WAV header incomplete' };
+  const out = { isAudio: true, sampleRate: fmt.sampleRate, channels: fmt.channels, durationSec: fmt.byteRate ? dataSize / fmt.byteRate : 0 };
+  const ns = nameStamp(file.name);
+  const dm = bext && bext.date.match(/^(\d{4})[-:](\d{2})[-:](\d{2})$/);
+  const dateOk = dm ? { y:+dm[1], mo:+dm[2], d:+dm[3] } : (ns ? { y:ns.y, mo:ns.mo, d:ns.d } : null);
+  let sec = null;
+  if (bext && bext.tr > 0 && bext.tr / fmt.sampleRate < 86400) { sec = bext.tr / fmt.sampleRate; out.source = 'BWF time reference'; }
+  else if (bext && /^\d{2}[:\-]\d{2}[:\-]\d{2}$/.test(bext.time) && bext.time.replace(/\D/g, '') !== '000000') {
+    const t = bext.time.split(/[:\-]/).map(Number); sec = t[0]*3600 + t[1]*60 + t[2]; out.source = 'BWF origination time';
+  } else if (ns) { sec = ns.sec; out.source = 'filename only (no time inside file)'; }
+  if (sec == null || !dateOk) return Object.assign(out, { error: 'No usable time in this WAV (no BWF data and no time in filename)' });
+  out.wallEpoch = Date.UTC(dateOk.y, dateOk.mo - 1, dateOk.d) / 1000 + sec;
+  return out;
+}
+async function readClipInfo(file) {
+  return /\.wav$/i.test(file.name) ? readWavInfo(file) : readCreationInfo(file);
+}
+// wall-clock seconds stored as pseudo-UTC (WAV times are already local, no zone conversion)
+function wallParts(epoch) {
+  const d = new Date(Math.floor(epoch) * 1000);
+  return {
+    date: d.getUTCFullYear() + '-' + String(d.getUTCMonth()+1).padStart(2,'0') + '-' + String(d.getUTCDate()).padStart(2,'0'),
+    sec: d.getUTCHours()*3600 + d.getUTCMinutes()*60 + d.getUTCSeconds() + (epoch - Math.floor(epoch))
+  };
+}
+
+// Midnight warnings for one camera's clips (startSec/durSec/date already shifted)
+function midnightWarnings(clips) {
+  const out = [];
+  const ok = clips.filter(c => c.startSec != null);
+  ok.forEach(c => {
+    const over = c.startSec + c.durSec - 86400;
+    if (over > 0.5) out.push(c.name + ' runs past midnight by ' + fmtSec(over) + ' (starts ' + fmtSec(c.startSec) + ', ' + fmtSec(c.durSec) + ' long).');
+  });
+  const dates = [...new Set(ok.map(c => c.date))].sort();
+  if (dates.length > 1) {
+    out.push('Clips span ' + dates.length + ' different dates (' + dates.join(', ') + '). They are all placed on one 24-hour day, so later-date clips wrap back to 00:00 and may land on top of earlier ones.');
+  }
+  return out;
+}
+
+function secToFrames(sec, rateKey) { return Math.round(sec * RATES[rateKey].real); }
+function fmtSec(sec) {
+  const p = x => String(x).padStart(2, '0');
+  return p(Math.floor(sec/3600)) + ':' + p(Math.floor(sec/60)%60) + ':' + p(Math.floor(sec)%60);
+}
+
+function xmlEsc(s) {
+  return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');
+}
+function rateXml(rateKey) {
+  const r = RATES[rateKey];
+  return '<rate><timebase>' + r.base + '</timebase><ntsc>' + (r.ntsc ? 'TRUE' : 'FALSE') + '</ntsc></rate>';
+}
+function pathToUrl(p) {
+  p = p.replace(/\\/g, '/');
+  const parts = p.split('/').filter((s, i) => s !== '' || i === 0);
+  // Premiere's XML import failed on %26 (&) and a raw ~ in paths; & is written as a plain character
+  // (xmlEsc turns it into &amp;) and ~ as %7E. This matches the version that imported successfully.
+  const enc = parts.map((seg, i) => (i === 0 && /^[A-Za-z]:$/.test(seg)) ? seg.replace(':', '%3a') : encodeURIComponent(seg).replace(/%2F/g,'/').replace(/%26/g, '&').replace(/~/g, '%7E'));
+  return 'file://localhost/' + enc.join('/');
+}
+
+// cams: [{name, fps, clips:[{name, fullPath, startSec, durSec, isAudio, sampleRate, channels, hasAudio, audioChannels, audioRate}]}]
+// opts.includeAudio (default true): also place the audio of video clips on linked audio tracks
+function buildXml(seqName, seqFpsKey, cams, opts) {
+  const incAudio = !opts || opts.includeAudio !== false;
+  const incLabels = !opts || opts.labels !== false;
+  const seqR = RATES[seqFpsKey];
+  const seqDF = !!seqR.df;
+  const tcXml = (rk, startSec) => {
+    const fr = secToFrames(startSec, rk), df = !!RATES[rk].df;
+    return '<timecode>' + rateXml(rk) + '<string>' + framesToTC(fr, rk, df) + '</string><frame>' + fr + '</frame><displayformat>' + (df ? 'DF' : 'NDF') + '</displayformat></timecode>';
+  };
+  const audioOf = c => {
+    const raw = c.isAudio ? c.channels : c.audioChannels;
+    return { ch: Math.max(1, Math.min(2, raw || (c.isAudio ? 1 : 2))), rate: (c.isAudio ? c.sampleRate : c.audioRate) || 48000 };
+  };
+
+  // ---- pass 1: lanes (no overlaps within a track) and track numbering ----
+  const plans = []; let vCount = 0, aCount = 0, maxEnd = 0;
+  cams.forEach(cam => {
+    const clips = cam.clips.filter(c => c.startSec != null).sort((x, y) => x.startSec - y.startSec);
+    const vl = [], wl = [], items = [];
+    clips.forEach(c => {
+      const sStart = secToFrames(c.startSec, seqFpsKey);
+      const sDur = Math.max(1, secToFrames(c.durSec, seqFpsKey));
+      const lanes = c.isAudio ? wl : vl;
+      let lane = lanes.findIndex(e => e <= sStart);
+      if (lane < 0) { lanes.push(0); lane = lanes.length - 1; }
+      lanes[lane] = sStart + sDur;
+      maxEnd = Math.max(maxEnd, sStart + sDur);
+      items.push({ c, lane, sStart, sDur, hasA: !!c.isAudio || (incAudio && c.hasAudio === true) });
+    });
+    const vaItems = items.filter(i => !i.c.isAudio && i.hasA), wItems = items.filter(i => i.c.isAudio);
+    const plan = { cam, items, vBase: vCount, nW: wl.length };
+    plan.vaCh = vaItems.length ? Math.max(...vaItems.map(i => audioOf(i.c).ch)) : 0;
+    plan.wCh = wItems.length ? Math.max(...wItems.map(i => audioOf(i.c).ch)) : 0;
+    vCount += vl.length;
+    plan.nVA = vaItems.length ? vl.length : 0;
+    plan.vaBase = aCount; aCount += plan.nVA * plan.vaCh;
+    plan.wBase = aCount; aCount += plan.nW * plan.wCh;
+    plans.push(plan);
+  });
+  const vT = Array.from({ length: vCount }, () => []);
+  const aT = Array.from({ length: aCount }, () => []);
+  const aMeta = new Array(aCount);
+  plans.forEach(pl => {
+    for (let l = 0; l < pl.nVA; l++) for (let k = 0; k < pl.vaCh; k++) aMeta[pl.vaBase + l * pl.vaCh + k] = { k, n: pl.vaCh };
+    for (let l = 0; l < pl.nW; l++) for (let k = 0; k < pl.wCh; k++) aMeta[pl.wBase + l * pl.wCh + k] = { k, n: pl.wCh };
+  });
+
+  // ---- pass 2: build clip items ----
+  let fileId = 0, clipId = 0;
+  plans.forEach(pl => pl.items.forEach(it => {
+    const c = it.c, cam = pl.cam, isWav = !!c.isAudio;
+    const fid = ++fileId;
+    const a = audioOf(c);
+    const rk = isWav ? seqFpsKey : cam.fps;
+    const dur = isWav ? it.sDur : Math.max(1, secToFrames(c.durSec, cam.fps));
+    const elems = [];
+    if (!isWav) elems.push({ id: ++clipId, type: 'video', track: pl.vBase + it.lane, arr: vT });
+    if (it.hasA) {
+      const base = isWav ? pl.wBase + it.lane * pl.wCh : pl.vaBase + it.lane * pl.vaCh;
+      for (let k = 0; k < a.ch; k++) elems.push({ id: ++clipId, type: 'audio', ch: k, track: base + k, arr: aT });
+    }
+    elems.forEach(e => { e.clipIdx = e.arr[e.track].length + 1; });
+    const links = elems.length > 1 ? elems.map(e =>
+      '<link><linkclipref>clipitem-' + e.id + '</linkclipref><mediatype>' + e.type + '</mediatype><trackindex>' + (e.track + 1) + '</trackindex><clipindex>' + e.clipIdx + '</clipindex>' + (e.type === 'audio' ? '<groupindex>1</groupindex>' : '') + '</link>').join('') : '';
+    const audioMedia = it.hasA ? '<audio><samplecharacteristics><depth>16</depth><samplerate>' + a.rate + '</samplerate></samplecharacteristics><channelcount>' + a.ch + '</channelcount></audio>' : '';
+    const fileFull = '<file id="file-' + fid + '"><name>' + xmlEsc(c.name) + '</name><pathurl>' + xmlEsc(pathToUrl(c.fullPath)) + '</pathurl>' + rateXml(rk) +
+      '<duration>' + dur + '</duration>' + tcXml(rk, c.startSec) +
+      '<media>' + (isWav ? '' : '<video><samplecharacteristics>' + rateXml(rk) + '<width>3840</width><height>2160</height></samplecharacteristics></video>') + audioMedia + '</media></file>';
+    elems.forEach((e, n) => {
+      const str = '<clipitem id="clipitem-' + e.id + '"' + (e.type === 'audio' ? ' premiereChannelType="' + (a.ch === 2 ? 'stereo' : 'mono') + '"' : '') + '>' +
+        '<name>' + xmlEsc(c.name) + '</name><enabled>TRUE</enabled><duration>' + dur + '</duration>' + rateXml(rk) +
+        '<start>' + it.sStart + '</start><end>' + (it.sStart + it.sDur) + '</end><in>0</in><out>' + dur + '</out>' +
+        (n === 0 ? fileFull : '<file id="file-' + fid + '"/>') +
+        (e.type === 'audio' ? '<sourcetrack><mediatype>audio</mediatype><trackindex>' + (e.ch + 1) + '</trackindex></sourcetrack>' : '') +
+        links + (incLabels && cam.label ? '<labels><label2>' + xmlEsc(cam.label) + '</label2></labels>' : '') + '</clipitem>';
+      e.arr[e.track].push(str);
+    });
+  }));
+
+  const vXml = vT.map(items => '<track>' + items.join('') + '</track>').join('');
+  const aXml = aT.map((items, i) => '<track currentExplodedTrackIndex="' + aMeta[i].k + '" totalExplodedTrackCount="' + aMeta[i].n + '" premiereTrackType="' + (aMeta[i].n === 2 ? 'Stereo' : 'Mono') + '">' + items.join('') + '</track>').join('');
+  return '<?xml version="1.0" encoding="UTF-8"?>\n<!DOCTYPE xmeml>\n<xmeml version="4">' +
+    '<sequence id="sequence-1"><name>' + xmlEsc(seqName) + '</name><duration>' + maxEnd + '</duration>' + rateXml(seqFpsKey) +
+    '<timecode>' + rateXml(seqFpsKey) + '<string>' + framesToTC(0, seqFpsKey, seqDF) + '</string><frame>0</frame><displayformat>' + (seqDF ? 'DF' : 'NDF') + '</displayformat></timecode>' +
+    '<media><video><format><samplecharacteristics>' + rateXml(seqFpsKey) + '<width>3840</width><height>2160</height><pixelaspectratio>square</pixelaspectratio></samplecharacteristics></format>' +
+    vXml + '</video>' +
+    (aCount ? '<audio><numOutputChannels>2</numOutputChannels><format><samplecharacteristics><depth>16</depth><samplerate>48000</samplerate></samplecharacteristics></format>' + aXml + '</audio>' : '') +
+    '</media></sequence></xmeml>\n';
+}
+// ================= CORE END =================
+
+// ================= UI =================
+if (typeof document !== 'undefined') {
+  const camsEl = document.getElementById('cams');
+  const cams = [];
+  const fpsOptions = Object.keys(RATES).map(k => '<option value="' + k + '">' + k + ' fps</option>').join('');
+  // Premiere's default label colors (names as Premiere writes them in XML); hex values are approximate swatches
+  const LABEL_HEX = { Violet:'#9a6ad8', Iris:'#5b5bd6', Caribbean:'#1aa8a0', Lavender:'#b9a3e3', Cerulean:'#1ea7e1', Forest:'#2e8b3d', Rose:'#e0558a', Mango:'#f08a24', Purple:'#8a3fc0', Blue:'#2b59d9', Teal:'#1a9a9a', Magenta:'#d6359f', Tan:'#c8a97e', Green:'#59b83a', Brown:'#8a5a3c', Yellow:'#f2d21b' };
+  const LABEL_DEFAULTS = ['Cerulean', 'Mango', 'Forest', 'Rose', 'Violet', 'Yellow', 'Caribbean', 'Magenta', 'Iris', 'Tan', 'Lavender', 'Green', 'Purple', 'Teal', 'Brown', 'Blue'];
+  const labelOptions = '<option value="">None</option>' + Object.keys(LABEL_HEX).map(n => '<option value="' + n + '">' + n + '</option>').join('');
+  const seqFpsEl = document.getElementById('seqFps');
+  seqFpsEl.innerHTML = fpsOptions; seqFpsEl.value = '29.97';
+
+  function addCam() {
+    const cam = { name: 'Camera ' + (cams.length + 1), fps: '29.97', label: LABEL_DEFAULTS[cams.length % LABEL_DEFAULTS.length], shift: 0, dateFilter: '', folder: '', clips: [], rawFiles: [], exts: 'mp4,mov,m4v,insv,wav' };
+    cams.push(cam);
+    const card = document.createElement('div');
+    card.className = 'card';
+    card.innerHTML =
+      '<div class="row">' +
+        '<div><label>Camera name</label><input type="text" class="cn" value="' + cam.name + '" style="width:160px"></div>' +
+        '<div><label>Frame rate of this camera</label><select class="cf">' + fpsOptions + '</select></div>' +
+        '<div><label>File types to include</label><input type="text" class="ce" value="' + cam.exts + '" style="width:170px"></div>' +
+        '<div><label>Shift all clips by (hours, e.g. 1 or -1.5)</label><input type="number" class="sh" value="0" step="0.25" style="width:120px"></div>' +
+        '<div><label>Label color in Premiere</label><select class="cl">' + labelOptions + '</select><span class="sw" style="display:inline-block;width:14px;height:14px;border-radius:3px;margin-left:6px;vertical-align:middle"></span></div>' +
+        '<div class="dw" style="display:none"><label>Only include clips from this date</label><select class="cd"></select></div>' +
+      '</div>' +
+      '<div class="row" style="margin-top:12px">' +
+        '<div><label>Folder path on your computer (copy it from the Explorer address bar)</label><input type="text" class="path cp" placeholder="X:\\Dropbox\\05-2026_mines\\april-trip\\2_Media\\Xyla drone"></div>' +
+      '</div>' +
+      '<div class="row" style="margin-top:12px">' +
+        '<label class="btn">Choose files<input type="file" class="pm" multiple accept="video/*,audio/*,.insv,.mov,.mp4,.wav" style="display:none"></label>' +
+        '<label class="btn ghost">or choose folder<input type="file" class="pf" webkitdirectory style="display:none"></label>' +
+        '<span class="hint cs" style="margin:0"></span>' +
+      '</div>' +
+      '<div class="cw hint warn" style="margin-top:10px"></div>' +
+      '<div class="tableWrap"></div>' +
+      '<div class="row" style="margin-top:12px"><button class="ghost rc">Reset camera</button></div>';
+    camsEl.appendChild(card);
+    // a new card starts with the previous card's folder path, since cameras often share a folder
+    if (cams.length > 1 && cams[cams.length - 2].folder) {
+      cam.folder = cams[cams.length - 2].folder;
+      card.querySelector('.cp').value = cam.folder;
+    }
+    card.querySelector('.cf').innerHTML = fpsOptions;
+    card.querySelector('.cf').value = cam.fps;
+    const showLabel = () => { card.querySelector('.cl').value = cam.label; card.querySelector('.sw').style.background = LABEL_HEX[cam.label] || 'transparent'; };
+    showLabel();
+    card.querySelector('.cl').onchange = e => { cam.label = e.target.value; showLabel(); };
+    card.querySelector('.cn').oninput = e => cam.name = e.target.value;
+    card.querySelector('.cf').onchange = e => { cam.fps = e.target.value; };
+    card.querySelector('.cp').oninput = e => {
+      cam.folder = e.target.value; recalc(cam, card);
+      if (cam.folderName && cleanFolder(cam.folder)) lsSet('ctt:' + cam.folderName.toLowerCase(), cleanFolder(cam.folder));
+    };
+    card.querySelector('.ce').oninput = e => { cam.exts = e.target.value; };
+    card.querySelector('.cd').onchange = e => { cam.dateFilter = e.target.value; recalc(cam, card); };
+    card.querySelector('.sh').oninput = e => { cam.shift = parseFloat(e.target.value) || 0; recalc(cam, card); };
+    const pick = (isFolder) => async e => {
+      cam.rawFiles = Array.from(e.target.files);
+      cam.isFolder = isFolder;
+      const f0 = cam.rawFiles[0];
+      cam.folderName = (isFolder && f0 && f0.webkitRelativePath) ? f0.webkitRelativePath.split('/')[0] : '';
+      cam.pathNote = false;
+      if (cam.folderName) {
+        const sv = lsGet('ctt:' + cam.folderName.toLowerCase());
+        if (sv) { cam.folder = sv; card.querySelector('.cp').value = sv; cam.pathNote = true; }
+      }
+      await load(cam, card);
+    };
+    card.querySelector('.pf').onchange = pick(true);
+    card.querySelector('.pm').onchange = pick(false);
+    card.querySelector('.rc').onclick = () => {
+      Object.assign(cam, { name: 'Camera ' + (cams.indexOf(cam) + 1), label: LABEL_DEFAULTS[cams.indexOf(cam) % LABEL_DEFAULTS.length], fps: '29.97', shift: 0, dateFilter: '', folder: '', folderName: '', isFolder: false, pathNote: false, clips: [], rawFiles: [], exts: 'mp4,mov,m4v,insv,wav' });
+      card.querySelector('.cn').value = cam.name;
+      showLabel();
+      card.querySelector('.cf').value = cam.fps;
+      card.querySelector('.ce').value = cam.exts;
+      card.querySelector('.sh').value = 0;
+      card.querySelector('.cp').value = '';
+      card.querySelector('.pf').value = '';
+      card.querySelector('.pm').value = '';
+      card.querySelector('.cs').textContent = '';
+      recalc(cam, card);
+    };
+  }
+
+  function cleanFolder(p) {
+    p = p.trim().replace(/^"|"$/g, '').replace(/\\/g, '/').replace(/\/+$/, '');
+    // if a file path was pasted (e.g. from "Copy as path"), keep only its folder
+    if (/\/[^\/]+\.(mp4|mov|m4v|insv|prx|wav|mxf|mts|avi)$/i.test(p)) p = p.replace(/\/[^\/]+$/, '');
+    return p;
+  }
+  function lsGet(k) { try { return localStorage.getItem(k); } catch (e) { return null; } }
+  function lsSet(k, v) { try { localStorage.setItem(k, v); } catch (e) {} }
+
+  async function load(cam, card) {
+    const exts = cam.exts.split(',').map(s => s.trim().toLowerCase().replace(/^\./, '')).filter(Boolean);
+    const files = cam.rawFiles.filter(f => !f.name.startsWith('._') && exts.includes(f.name.split('.').pop().toLowerCase()));
+    const stat = card.querySelector('.cs');
+    cam.clips = [];
+    for (let i = 0; i < files.length; i++) {
+      stat.textContent = 'Reading ' + (i + 1) + ' of ' + files.length + '...';
+      const f = files[i];
+      let rel = f.name;
+      if (cam.isFolder && f.webkitRelativePath) rel = f.webkitRelativePath.split('/').slice(1).join('/');
+      const info = await readClipInfo(f);
+      cam.clips.push({ name: f.name, rel, info, hint: hintSecFromName(f.name) });
+    }
+    stat.textContent = files.length + ' clips read (' + (cam.rawFiles.length - files.length) + ' other files skipped).' + (cam.pathNote ? ' Folder path was filled in from last time: check it is right.' : '');
+    recalc(cam, card);
+  }
+
+  function recalc(cam, card) {
+    const base = cleanFolder(cam.folder);
+    card.querySelector('.cp').style.borderColor = (!base && cam.clips.length) ? 'var(--bad)' : '';
+    cam.clips.forEach(c => {
+      c.fullPath = (base ? base + '/' : '') + c.rel;
+      c.isAudio = !!c.info.isAudio; c.sampleRate = c.info.sampleRate; c.channels = c.info.channels; c.hasAudio = c.info.hasAudio; c.audioChannels = c.info.audioChannels; c.audioRate = c.info.audioRate;
+      if (c.info.unix != null || c.info.wallEpoch != null) {
+        const sh = (cam.shift || 0) * 3600;
+        const lp = c.info.wallEpoch != null ? wallParts(c.info.wallEpoch + sh) : localParts(c.info.unix + sh);
+        c.startSec = lp.sec; c.date = lp.date; c.durSec = c.info.durationSec;
+      } else { c.startSec = null; c.durSec = c.info.durationSec || 0; }
+    });
+    cam.clips.sort((a, b) => (a.startSec ?? 1e9) - (b.startSec ?? 1e9));
+    const counts = {};
+    cam.clips.forEach(c => { if (c.startSec != null) counts[c.date] = (counts[c.date] || 0) + 1; });
+    const dates = Object.keys(counts).sort();
+    if (cam.dateFilter && !counts[cam.dateFilter]) cam.dateFilter = '';
+    const sel = card.querySelector('.cd');
+    sel.innerHTML = '<option value="">All dates (' + dates.reduce((n, d) => n + counts[d], 0) + ' clips, they will overlap)</option>' + dates.map(d => '<option value="' + d + '">' + d + ' (' + counts[d] + ' clips)</option>').join('');
+    sel.value = cam.dateFilter;
+    card.querySelector('.dw').style.display = dates.length > 1 ? '' : 'none';
+    const keep = c => c.startSec != null && (!cam.dateFilter || c.date === cam.dateFilter);
+    const warns = midnightWarnings(cam.clips.filter(keep));
+    card.querySelector('.cw').innerHTML = warns.length ? '&#9888; Midnight warning:<br>' + warns.map(xmlEsc).join('<br>') : '';
+    let html = '<table><tr><th>File</th><th>Date</th><th>Time of day</th><th>Timecode</th><th>Length</th><th>Source</th><th>Check vs. filename</th></tr>';
+    cam.clips.forEach(c => {
+      if (c.startSec == null) {
+        html += '<tr><td class="name">' + xmlEsc(c.name) + '</td><td colspan="6" class="bad">' + xmlEsc(c.info.error) + '</td></tr>';
+        return;
+      }
+      const r = RATES[cam.fps];
+      const tc = framesToTC(secToFrames(c.startSec, cam.fps), cam.fps, !!r.df);
+      let chk = '<span class="hint" style="margin:0">no time in filename</span>';
+      if (c.hint != null) {
+        const diff = c.startSec - c.hint;
+        chk = Math.abs(diff) <= 120 ? '<span class="ok">matches</span>'
+          : '<span class="warn">differs by ' + (diff < 0 ? '-' : '+') + fmtSec(Math.abs(diff)) + '</span>';
+        if (cam.shift) chk += ' <span class="hint" style="margin:0">(incl. your ' + cam.shift + ' h shift)</span>';
+      }
+      html += '<tr' + (keep(c) ? '' : ' style="opacity:.35" title="Not included: different date"') + '><td class="name">' + xmlEsc(c.name) + '</td><td>' + c.date + '</td><td class="mono">' + fmtSec(c.startSec) + '</td><td class="mono">' + tc + '</td><td class="mono">' + fmtSec(c.durSec) + '</td><td class="hint" style="margin:0">' + xmlEsc(c.info.source || ('file header (video' + (c.info.hasAudio === true ? ', has audio' : c.info.hasAudio === false ? ', no audio' : '') + ')')) + '</td><td>' + chk + '</td></tr>';
+    });
+    html += '</table>';
+    card.querySelector('.tableWrap').innerHTML = cam.clips.length ? html : '';
+  }
+
+  document.getElementById('addCam').onclick = addCam;
+  addCam();
+
+  document.getElementById('make').onclick = () => {
+    const st = document.getElementById('status');
+    const used = cams.filter(c => c.clips.some(x => x.startSec != null));
+    if (!used.length) {
+      st.className = 'hint bad'; st.textContent = 'Nothing to export: no clips with a readable time were loaded.';
+      alert('Nothing to export yet. Choose a folder or files for at least one camera, and check the table shows a time for them (clips showing a red error are skipped).');
+      return;
+    }
+    const noPath = used.filter(c => !cleanFolder(c.folder));
+    if (noPath.length) {
+      st.className = 'hint bad';
+      st.textContent = 'Not created: the folder path box is empty for ' + noPath.map(c => c.name).join(', ') + ' (outlined in red). Paste the full folder path from Explorer so Premiere can find the files.';
+      st.scrollIntoView({ block: 'center' });
+      alert('XML not created.\n\nThe folder path box is empty for: ' + noPath.map(c => c.name).join(', ') + '.\n\nPaste the full folder path from Explorer into that box (it is outlined in red), then click Create again.');
+      return;
+    }
+    const xml = buildXml(document.getElementById('seqName').value || 'Time of Day Layout', seqFpsEl.value,
+      used.map(c => ({ name: c.name, fps: c.fps, label: c.label, clips: c.clips.filter(x => !c.dateFilter || x.date === c.dateFilter) })), { includeAudio: document.getElementById('incAudio').checked, labels: document.getElementById('incLabels').checked });
+    const blob = new Blob([xml], { type: 'application/xml' });
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(blob);
+    a.download = (document.getElementById('seqName').value || 'Time of Day Layout').replace(/[^\w .-]/g, '') + '.xml';
+    a.click();
+    st.className = 'hint ' + (noPath.length ? 'warn' : 'ok');
+    st.textContent = noPath.length
+      ? 'XML downloaded, but a folder path was empty for: ' + noPath.map(c => c.name).join(', ') + '. Premiere will ask you to locate those files.'
+      : 'XML downloaded. Import it in Premiere with File > Import.';
+  };
+}
+</script>
+</body>
+</html>
